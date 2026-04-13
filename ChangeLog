@@ -1,3 +1,9 @@
+2026-04-13         Arnold D. Robbins     <arnold@skeeve.com>
+
+	* charset.twjr: Adjust date and version. Move all handling
+	of case ignoring into charset.
+	* tests.good: Adjusted.
+
 2026-03-24         Arnold D. Robbins     <arnold@skeeve.com>
 
 	* charset.twjr: Remove the #pragma statements for unused
