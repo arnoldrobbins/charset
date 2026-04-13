@@ -9879,16 +9879,19 @@ match a given character class.
 We expect the regexp parser to pull the name out of the expression
 (e.g., @code{alpha}), and hand that to us as a regular C string.
 
-@<API functions@>=
-/* charset_add_cclass --- add a character class, like "alnum" */
+We have to do some additional singing and dancing if ignoring
+case and we receive either @code{"lower"} or @code{"upper"}. Sigh.
 
-Static int
-charset_add_cclass(charset_t *set, const char *cclass)
+@<helper functions@>=
+/* add_cclass_to_set --- add a character class, like "alnum" - mechanics */
+
+static int find_class(const char *cclass);
+static int wide_char_range_loop(charset_t *set, const char *cclass, wctype_t ctype);
+
+static int
+add_cclass_to_set(charset_t *set, const char *cclass)
 {
-	@<check for NULL pointer@>
-	@<check if finalized@>
-	if (cclass == NULL)
-		return CSET_EBADPTR;
+	// various checks handled by caller
 
 	int index = find_class(cclass);
 
@@ -9911,6 +9914,40 @@ charset_add_cclass(charset_t *set, const char *cclass)
 	}
 
 	return CSET_SUCCESS;
+}
+@
+
+@<API functions@>=
+/* charset_add_cclass --- add a character class, like "alnum" - logic */
+
+Static int
+charset_add_cclass(charset_t *set, const char *cclass)
+{
+	@<check for NULL pointer@>
+	@<check if finalized@>
+	if (cclass == NULL)
+		return CSET_EBADPTR;
+
+	int result = add_cclass_to_set(set, cclass);
+	if (result != CSET_SUCCESS)
+		return result;
+
+	if (set->ignore_case) {
+		const char *other = NULL;
+
+		if (strcmp(cclass, "lower") == 0)
+			other = "upper";
+		else if (strcmp(cclass, "upper") == 0)
+			other = "lower";
+
+		if (other != NULL) {
+			result = add_cclass_to_set(set, other);
+			if (result != CSET_SUCCESS)
+				return result;
+		}
+	}
+
+	return result;
 }
 @
 
