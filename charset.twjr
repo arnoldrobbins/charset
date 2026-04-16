@@ -18,8 +18,8 @@
 @c This sets the edition of the document.
 
 @c These apply across the board.
-@set UPDATE-MONTH March, 2026
-@set EDITION 0.72
+@set UPDATE-MONTH April, 2026
+@set EDITION 0.75
 
 @set TITLE Efficient Searching of Large Character Sets --- Take Two And A Half
 @set SHORTTITLE Searching Character Sets
@@ -321,17 +321,18 @@ the memory:
 
 @<data structures@>=
 struct _charset {
-	bool     no_newlines;       // If \n can't be in the set
-	bool     finalized;         // No more changes possible
-	bool	 is_utf8;			// True if using a UTF-8 character set
-	bool	 locale_is_8bit;	// Use isalpha() etc. instead of iswalpha() etc.
-	size_t   nchars_inuse;      // Number of characters used
-	size_t   nchars_allocated;  // Number of characters allocated
-	int32_t  *chars;            // Characters added to the set
-	size_t   nelems;            // Number of elements (items) in use
-	size_t   allocated;         // Number allocated
-	size_t	 nelems8bit;		// Number of elements covering 0-255
-	set_item *items;            // Array of items
+    bool     no_newlines;       // If \n can't be in the set
+    bool     finalized;         // No more changes possible
+    bool     is_utf8;           // True if using a UTF-8 character set
+    bool     locale_is_8bit;    // Use isalpha() etc. instead of iswalpha() etc.
+    bool     ignore_case;       // This charset should ignore case
+    size_t   nchars_inuse;      // Number of characters used
+    size_t   nchars_allocated;  // Number of characters allocated
+    int32_t  *chars;            // Characters added to the set
+    size_t   nelems;            // Number of elements (items) in use
+    size_t   allocated;         // Number allocated
+    size_t   nelems8bit;        // Number of elements covering 0-255
+    set_item *items;            // Array of items
 };
 @
 
@@ -376,7 +377,8 @@ allocates the memory and forces it to zero.
 /* charset_create --- make a new charset_t and initialize it */
 
 Static charset_t *
-charset_create(int *errcode, bool locale_is_8bit, bool is_utf8)
+charset_create(int *errcode, bool locale_is_8bit,
+               bool is_utf8, bool ignore_case)
 {
 	if (errcode == NULL)
 		return NULL;
@@ -390,6 +392,7 @@ charset_create(int *errcode, bool locale_is_8bit, bool is_utf8)
 	memset(set, 0, sizeof(charset_t));
 	set->locale_is_8bit = locale_is_8bit;
 	set->is_utf8 = is_utf8;
+	set->ignore_case = ignore_case;
 
 	*errcode = CSET_SUCCESS;
 	return set;
@@ -397,7 +400,7 @@ charset_create(int *errcode, bool locale_is_8bit, bool is_utf8)
 @
 
 @<API declarations@>=
-Static charset_t *charset_create(int *errcode, bool locale_is_8bit, bool is_utf8);
+Static charset_t *charset_create(int *errcode, bool locale_is_8bit, bool is_utf8, bool ignore_case);
 @
 
 The @code{Static} ``keyword'' is handled in @ref{Source Files}.
@@ -419,8 +422,30 @@ Initially, we simply add each character into @code{set->chars}.
 The API functions return an error code; @code{CSET_SUCCESS} is for
 when everything is good.
 
+As @code{charset} has evolved, it was decided to move @emph{all}
+the logic for ignoring case into it.  As a result, we have to
+separate out the management of the data structure from the logic
+of deciding which characters to add to it.  This will be true
+further on for equivalence characters also.
+
+@<helper functions@>=
+/* add_char_to_set --- handle adding a single character - mechanics  */
+
+static int
+add_char_to_set(charset_t *set, int32_t wc)
+{
+	/* NULL ponter, finalized, and range checks handled by callers */
+	@<create or grow the array of wide characters@>
+
+	set->chars[set->nchars_inuse++] = wc;
+	set->chars[set->nchars_inuse] = L'\0';	// make it into a string
+
+	return CSET_SUCCESS;
+}
+@
+
 @<API functions@>=
-/* charset_add_char --- add a single wide character to the set */
+/* charset_add_char --- add a single wide character to the set - logic */
 
 Static int
 charset_add_char(charset_t *set, int32_t wc)
@@ -431,12 +456,13 @@ charset_add_char(charset_t *set, int32_t wc)
 	if (wc < 0)
 		return CSET_ERANGE;
 
-	@<create or grow the array of wide characters@>
+	int result = add_char_to_set(set, wc);
+	if (result != CSET_SUCCESS)
+		return result;
 
-	set->chars[set->nchars_inuse++] = wc;
-	set->chars[set->nchars_inuse] = L'\0';	// make it into a string
+	@<add case variants of @code{wc}@>
 
-	return CSET_SUCCESS;
+	return result;
 }
 @
 
@@ -464,7 +490,7 @@ if (set->finalized)
 
 The array of wide characters must be held in the @code{charset_t},
 since items are added incrementally, and not all at once as
-in the previous incarnation (setsearch). The code to create
+in the previous incarnation (@code{setsearch}). The code to create
 or grow the array follows a standard pattern.
 
 @<create or grow the array of wide characters@>=
@@ -488,57 +514,38 @@ if (set->chars == NULL) {
 }
 @
 
+When ignoring case, we check the results of both upper- and lower-case
+conversions, as there are some (rare) characters where the result of
+both conversions differs from the character itself.
+
+Additionally, we have to use the correct @samp{toXXX()} routine, based on
+whether or not we're in an eight-bit locale.
+
+@<add case variants of @code{wc}@>=
+if (set->ignore_case) {
+	int32_t wcl = set->locale_is_8bit ? tolower(wc) : (int32_t) towlower(wc);
+	int32_t wcu = set->locale_is_8bit ? toupper(wc) : (int32_t) towupper(wc);
+
+	if (wcl != wc) {
+		result = add_char_to_set(set, wcl);
+		if (result != CSET_SUCCESS)
+			return result;
+	}
+
+	if (wcu != wc) {
+		result = add_char_to_set(set, wcu);
+		if (result != CSET_SUCCESS)
+			return result;
+	}
+}
+@
+
 @<macros@>=
 #define INITIAL_ALLOCATION 10
 @
 
 @<API declarations@>=
 Static int charset_add_char(charset_t *set, int32_t wc);
-@
-
-@node Ignoring Case
-@section Ignoring Case When Adding A Character
-
-Besides being able to add a character, we need the option to
-add a character and its upper- and lower-case variants.
-
-@<API functions@>=
-/* charset_add_char_ic --- add a single wide character to the set, and its case alternatives */
-
-Static int
-charset_add_char_ic(charset_t *set, int32_t wc)
-{
-	@<check for NULL pointer@>
-	@<check if finalized@>
-
-	if (wc < 0)
-		return CSET_ERANGE;
-
-	int result1 = charset_add_char(set, wc);
-
-	if (result1 == CSET_SUCCESS) {
-		int result2, result3;
-		result2 = result3 = CSET_SUCCESS;
-
-		int32_t wcl = set->locale_is_8bit == 1 ? tolower(wc) : (int32_t) towlower(wc);
-		int32_t wcu = set->locale_is_8bit == 1 ? toupper(wc) : (int32_t) towupper(wc);
-
-		if (wc != wcl || wc != wcu) {
-			result2 = charset_add_char(set, wcl);
-			result3 = charset_add_char(set, wcu);
-		}
-		if (result3 != CSET_SUCCESS)
-			return result3;
-		if (result2 != CSET_SUCCESS)
-			return result2;
-	}
-
-	return result1;
-}
-@
-
-@<API declarations@>=
-Static int charset_add_char_ic(charset_t *set, int32_t wc);
 @
 
 @node Adding Ranges
@@ -555,17 +562,13 @@ second time) and @code{b-d}.  The final range is subsumed within the
 first one.  Finalizing the data structure cleans all this up so that in
 the end there is only one @code{set_item}, for @code{a-e}.
 
-@<API functions@>=
-/* charset_add_range --- add a range item */
+@<helper functions@>=
+/* add_range_to_set --- add a range item - mechanics */
 
-Static int
-charset_add_range(charset_t *set, int32_t first, int32_t last)
+static int
+add_range_to_set(charset_t *set, int32_t first, int32_t last)
 {
-	@<check for NULL pointer@>
-	@<check if finalized@>
-
-	if (first < 0 || last < 0 || first > last)
-		return CSET_ERANGE;
+	// null pointer, finalized, and range check done in callers
 
 	@<create or grow the set of items if necessary@>
 
@@ -578,7 +581,60 @@ charset_add_range(charset_t *set, int32_t first, int32_t last)
 }
 @
 
-This code follows the same pattern as for dealing with the array of characters.
+@<API functions@>=
+/* charset_add_range --- add a range item - logic */
+
+Static int
+charset_add_range(charset_t *set, int32_t first, int32_t last)
+{
+	@<check for NULL pointer@>
+	@<check if finalized@>
+
+	if (first < 0 || last < 0 || first > last)
+		return CSET_ERANGE;
+
+	int result = add_range_to_set(set, first, last);
+	if (result != CSET_SUCCESS)
+		return result;
+
+	@<Add case-variants for range@>
+
+	return CSET_SUCCESS;
+}
+@
+
+When adding a range and ignoring case, after adding the range itself,
+we have to loop over the individual values in the range to get their
+case variants and then add them.
+
+In the case of a large range, it's quite possible that both the upper-
+and lower-case variants are already included in the range. (Consider,
+for example, @samp{[\0-\377]} for ASCII.)  Thus we first check that
+each variant is outside the range, and add it only if so.
+
+@<Add case-variants for range@>=
+if (set->ignore_case) {
+	for (int32_t i = first; i <= last; i++) {
+		int32_t wcl = set->locale_is_8bit ? tolower(i) : (int32_t) towlower(i);
+		int32_t wcu = set->locale_is_8bit ? toupper(i) : (int32_t) towupper(i);
+
+		int ret;
+		if (wcl < first || wcl > last) {
+			ret = add_char_to_set(set, wcl);
+			if (ret != CSET_SUCCESS)
+				return ret;
+		}
+		if (wcu < first || wcu > last) {
+			ret = add_char_to_set(set, wcu);
+			if (ret != CSET_SUCCESS)
+				return ret;
+		}
+	}
+}
+@
+
+The code for managing the array of @code{set_item}s follows the same
+pattern as for dealing with the array of characters.
 
 @<create or grow the set of items if necessary@>=
 if (set->items == NULL) {
@@ -642,14 +698,14 @@ charset_invert(charset_t *set, int *errcode)
 		}
 	}
 
-	charset_t *newset = charset_create(errcode, set->locale_is_8bit, set->is_utf8);
+	charset_t *newset = charset_create(errcode, set->locale_is_8bit, set->is_utf8, set->ignore_case);
 	if (newset == NULL)	// *errcode is already set
 		return NULL;
 
 	newset->no_newlines = set->no_newlines;
 
 	if (set->nelems == 0) {	// was empty
-		ret = charset_add_range(newset, 0, MAX_CODE_POINT);
+		ret = add_range_to_set(newset, 0, MAX_CODE_POINT);
 		if (ret == CSET_SUCCESS)
 			goto done;
 		else
@@ -660,13 +716,13 @@ charset_invert(charset_t *set, int *errcode)
 
 	for (size_t i = 0; i < set->nelems; i++) {
 		if (low < set->items[i].start) {
-			if ((ret = charset_add_range(newset, low, set->items[i].start - 1)) != CSET_SUCCESS)
+			if ((ret = add_range_to_set(newset, low, set->items[i].start - 1)) != CSET_SUCCESS)
 				goto fail;
 		}
 		low = set->items[i].end + 1;
 	}
 	if (low <= MAX_CODE_POINT) {
-		if ((ret = charset_add_range(newset, low, MAX_CODE_POINT)) != CSET_SUCCESS)
+		if ((ret = add_range_to_set(newset, low, MAX_CODE_POINT)) != CSET_SUCCESS)
 			goto fail;
 	}
 
@@ -840,7 +896,9 @@ ranges. That's done with the following @command{gawk} program:
 /\.\./ {
 	sub(/\.\./, " ")
 	$0 = $0
-	for (i = strtonum("0x" $1); i <= strtonum("0x" $2); i++)
+	i = strtonum("0x" $1)
+	j = strtonum("0x" $2)
+	for (; i <= j; i++)
 		printf "%X\n", i
 	next
 }
@@ -983,14 +1041,14 @@ The previous command runs for like 18 minutes! At three lines per equivalence:
 @example
 $ @kbd{wc -l OUT}
 23208 OUT
-$ @kbd{hp 23208 3}
+$ @kbd{hp 23208 3 /}
 7736.000000
 @end example
 
 Do we need all that?
 
 @example
-@ @kbd{gawk 'NF = 3 { print $3}' OUT | sed 's/,//' | sort -n}
+@ @kbd{gawk 'NF == 3 { print $3 }' OUT | sed 's/,//' | sort -n}
 ....
 134
 142
@@ -1023,6 +1081,10 @@ we only need to store a reference to the first one.
 
 Standard output gets the first occurrence of an equivalence class. The
 file @file{refs.txt} gets references.
+
+@strong{FIXME:} The code for @file{reprocess.awk} seems to have
+gotten lost. It'll be necessary to rewrite it if we need to
+do this again. Ooops.
 
 @example
 $ @kbd{gawk -f reprocess.awk OUT > OUT2}
@@ -6251,24 +6313,15 @@ cmp_refs(const void *l, const void *r)
 Finally, here's the actual C code. It is still only
 good for Unicode, but that's likely to be good enough:
 
-@<API functions@>=
-/* charset_add_equiv --- add an equivalence class */
+@<helper functions@>=
+/* add_equiv_to_set --- add the equivalent characters - mechanics */
 
-Static int
-charset_add_equiv(charset_t *set, int32_t equiv)
+static int
+add_equiv_to_set(charset_t *set, int32_t equiv)
 {
-	@<check for NULL pointer@>
-	@<check if finalized@>
-
-	if (equiv < 0)
-		return CSET_ERANGE;
+	// null pointer, finalized, and range check done in caller
 
 	int result;
-
-	if (! set->is_utf8) {
-		result = charset_add_char(set, equiv);
-		return result;
-	}
 
 	// search the refs table first
 	struct ref key_ref = { equiv, 0 };
@@ -6292,20 +6345,62 @@ charset_add_equiv(charset_t *set, int32_t equiv)
 						sizeof(struct equiv), cmp_equivs);
 
 	if (eq == NULL) {	// not in the equivs table, add the character
-		if ((result = charset_add_char(set, equiv)) != CSET_SUCCESS)
+		if ((result = add_char_to_set(set, equiv)) != CSET_SUCCESS)
 			return result;
 	} else {
 		// the key character
-		if ((result = charset_add_char(set, eq->the_char)) != CSET_SUCCESS)
+		if ((result = add_char_to_set(set, eq->the_char)) != CSET_SUCCESS)
 			return result;
 
 		// and add the equivalent ones
 		for (int i = 0; i < eq->count; i++)
-			if ((result = charset_add_char(set, eq->equivs[i])) != CSET_SUCCESS)
+			if ((result = add_char_to_set(set, eq->equivs[i])) != CSET_SUCCESS)
 				return result;
 	}
 
-	return CSET_SUCCESS;
+	return result;
+}
+@
+
+@<API functions@>=
+/* charset_add_equiv --- add an equivalence class - logic */
+
+Static int
+charset_add_equiv(charset_t *set, int32_t equiv)
+{
+	@<check for NULL pointer@>
+	@<check if finalized@>
+
+	if (equiv < 0)
+		return CSET_ERANGE;
+
+	int result;
+
+	if (! set->is_utf8) {
+		result = charset_add_char(set, equiv);	// handles ignore_case
+		return result;
+	}
+
+	result = add_equiv_to_set(set, equiv);
+
+	if (set->ignore_case) {
+		int32_t wcl = set->locale_is_8bit ? tolower(equiv) : (int32_t) towlower(equiv);
+		int32_t wcu = set->locale_is_8bit ? toupper(equiv) : (int32_t) towupper(equiv);
+
+		if (wcl != equiv) {
+			result = add_equiv_to_set(set, wcl);
+			if (result != CSET_SUCCESS)
+				return result;
+		}
+
+		if (wcu != equiv) {
+			result = add_equiv_to_set(set, wcu);
+			if (result != CSET_SUCCESS)
+				return result;
+		}
+	}
+
+	return result;
 }
 @
 
@@ -6334,7 +6429,7 @@ charset_add_collate(charset_t *set, const int32_t *collate)
 	if (collate[1] != L'\0')
 		return CSET_ECOLLATE;
 
-	return charset_add_char(set, collate[0]);
+	return charset_add_char(set, collate[0]);	// handles ignoring case
 }
 @iftangle
 @<enable @code{-Wunused-function}@>
@@ -9784,16 +9879,19 @@ match a given character class.
 We expect the regexp parser to pull the name out of the expression
 (e.g., @code{alpha}), and hand that to us as a regular C string.
 
-@<API functions@>=
-/* charset_add_cclass --- add a character class, like "alnum" */
+We have to do some additional singing and dancing if ignoring
+case and we receive either @code{"lower"} or @code{"upper"}. Sigh.
 
-Static int
-charset_add_cclass(charset_t *set, const char *cclass)
+@<helper functions@>=
+/* add_cclass_to_set --- add a character class, like "alnum" - mechanics */
+
+static int find_class(const char *cclass);
+static int wide_char_range_loop(charset_t *set, const char *cclass, wctype_t ctype);
+
+static int
+add_cclass_to_set(charset_t *set, const char *cclass)
 {
-	@<check for NULL pointer@>
-	@<check if finalized@>
-	if (cclass == NULL)
-		return CSET_EBADPTR;
+	// various checks handled by caller
 
 	int index = find_class(cclass);
 
@@ -9819,6 +9917,40 @@ charset_add_cclass(charset_t *set, const char *cclass)
 }
 @
 
+@<API functions@>=
+/* charset_add_cclass --- add a character class, like "alnum" - logic */
+
+Static int
+charset_add_cclass(charset_t *set, const char *cclass)
+{
+	@<check for NULL pointer@>
+	@<check if finalized@>
+	if (cclass == NULL)
+		return CSET_EBADPTR;
+
+	int result = add_cclass_to_set(set, cclass);
+	if (result != CSET_SUCCESS)
+		return result;
+
+	if (set->ignore_case) {
+		const char *other = NULL;
+
+		if (strcmp(cclass, "lower") == 0)
+			other = "upper";
+		else if (strcmp(cclass, "upper") == 0)
+			other = "lower";
+
+		if (other != NULL) {
+			result = add_cclass_to_set(set, other);
+			if (result != CSET_SUCCESS)
+				return result;
+		}
+	}
+
+	return result;
+}
+@
+
 @<loop over 256 values for given class@>=
 int (*charcheckfunc)(int c) = class_data[index].charcheckfunc;
 for (int32_t i = 0; i < 256; i++) {
@@ -9840,7 +9972,7 @@ for (int i = 0; i < 2; i++) {
 	if (data[i] == NULL)
 		break;
 	for (int j = 0; data[i][j].start != -1; j++) {
-		int ret = charset_add_range(set, data[i][j].start, data[i][j].end);
+		int ret = add_range_to_set(set, data[i][j].start, data[i][j].end);
 		if (ret != CSET_SUCCESS)
 			return ret;
 	}
@@ -9991,7 +10123,7 @@ if (pcache == NULL) {
 }
 pcache->name = buf;
 pcache->next = NULL;
-charset_t *newset = charset_create(errcode, set->locale_is_8bit, set->is_utf8);
+charset_t *newset = charset_create(errcode, set->locale_is_8bit, set->is_utf8, set->ignore_case);
 if (newset == NULL) {
 	// *errcode already set
 	free((void *) pcache->name);
@@ -10133,7 +10265,7 @@ charset_copy(charset_t *set, int *errcode)
 		return NULL;
 	}
 
-	charset_t *newset = charset_create(errcode, set->locale_is_8bit, set->is_utf8);
+	charset_t *newset = charset_create(errcode, set->locale_is_8bit, set->is_utf8, set->ignore_case);
 	if (newset == NULL)
 		return NULL;
 
@@ -10730,7 +10862,7 @@ for (i = 0, j = 1; j < set->nchars_inuse; i++, j++) {
 	} else if (set->chars[j] > set->chars[i] + 1) {
 		// acd...
 		// push a and start next range at c
-		result = charset_add_range(set, set->chars[range_start], set->chars[i]);
+		result = add_range_to_set(set, set->chars[range_start], set->chars[i]);
 		if (result != CSET_SUCCESS)
 			return result;
 		range_start = j;
@@ -10738,7 +10870,7 @@ for (i = 0, j = 1; j < set->nchars_inuse; i++, j++) {
 }
 // Get any final range or character
 if (set->nchars_inuse > 0 && range_start <= set->nchars_inuse - 1) {
-	result = charset_add_range(set, set->chars[range_start],
+	result = add_range_to_set(set, set->chars[range_start],
 				set->chars[set->nchars_inuse-1]);
 	if (result != CSET_SUCCESS)
 		return result;
@@ -11287,7 +11419,7 @@ parse_bracket_expr(const char *expr, int flags, int *errcode)
 		return NULL;
 	}
 
-	charset_t *bracket_expr = charset_create(errcode, false, true);
+	charset_t *bracket_expr = charset_create(errcode, false, true, (flags & CS_IGNORE_CASE) != 0);
 	if (bracket_expr == NULL || *errcode != CSET_SUCCESS)
 		return NULL;
 
@@ -11386,14 +11518,6 @@ parse_bracket_expr(const char *expr, int flags, int *errcode)
 			result = charset_add_range(bracket_expr, first_wc, second_wc);
 			@<check for failure@>
 
-			if (ignore_case) {
-				if (iswlower(first_wc) && iswlower(second_wc))
-					result = charset_add_range(bracket_expr, towupper(first_wc), towupper(second_wc));
-				else if (iswupper(first_wc) && iswupper(second_wc))
-					result = charset_add_range(bracket_expr, towlower(first_wc), towlower(second_wc));
-				@<check for failure@>
-			}
-
 			continue;
 		}
 
@@ -11401,14 +11525,6 @@ parse_bracket_expr(const char *expr, int flags, int *errcode)
 		// push cur_wchar onto wide character list
 		result = charset_add_char(bracket_expr, cur_wchar);
 		@<check for failure@>
-
-		if (ignore_case) {
-			if (iswlower(cur_wchar))
-				result = charset_add_char(bracket_expr, towupper(cur_wchar));
-			else if (iswupper(cur_wchar))
-				result = charset_add_char(bracket_expr, towlower(cur_wchar));
-			@<check for failure@>
-		}
 	}
 
 	if (cur_wchar != L']') {
@@ -11642,13 +11758,6 @@ if (cur_wchar == L'=') {
 
 	result = charset_add_equiv(bracket_expr, the_wc);
 	@<check for failure@>
-	if (ignore_case) {
-		if (iswlower(the_wc))
-			result = charset_add_equiv(bracket_expr, towupper(the_wc));
-		else if (iswupper(the_wc))
-			result = charset_add_equiv(bracket_expr, towlower(the_wc));
-		@<check for failure@>
-	}
 
 	continue;
 }
@@ -11681,14 +11790,6 @@ if (cur_wchar == L'.') {
 
 	result = charset_add_char(bracket_expr, the_wc);
 	@<check for failure@>
-
-	if (ignore_case) {
-		if (iswlower(the_wc))
-			result = charset_add_char(bracket_expr, towupper(the_wc));
-		else if (iswupper(the_wc))
-			result = charset_add_char(bracket_expr, towlower(the_wc));
-		@<check for failure@>
-	}
 
 	continue;
 }
@@ -11906,7 +12007,7 @@ for (i = 0; types[i].name != NULL; i++) {
 	types[i].fp = fp;
 	types[i].type = wctype(types[i].name);
 	int errcode = 0;
-	types[i].cset = charset_create(& errcode, false, true);
+	types[i].cset = charset_create(& errcode, false, true, false);
 }
 @
 
