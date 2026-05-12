@@ -10796,9 +10796,9 @@ charset_finalize(charset_t *set)
 }
 @
 
-Once we have the list of wide characters, sorting it is easy:
-Checking that @code{set->chars} lets us avoid ``undefined behavior''
-warnings from GCC's Undefined Behavior Sanitizor (UBSAN)
+Once we have the list of wide characters, sorting it is easy.
+Checking that @code{set->chars} is not @code{NULL} lets us avoid ``undefined behavior''
+warnings from GCC's Undefined Behavior Sanitizor (UBSAN):
 
 @<sort wide character list@>=
 if (set->chars != NULL)
@@ -10878,7 +10878,9 @@ if (set->nchars_inuse > 0 && range_start <= set->nchars_inuse - 1) {
 @
 
 Here too, we check for @code{NULL} before sorting to
-avoid undefined behavior.
+avoid undefined behavior. Thanks to Mike Haertel for
+the simplified code that coalesces adjacent and overlapping
+items.
 
 @<condense final array of @code{set_item}s@>=
 // sort it
@@ -10886,10 +10888,19 @@ if (set->items != NULL)
 	qsort(set->items, set->nelems,
 		sizeof(set_item), item_compare_for_sorting);
 
-// condense it
+// coalesce adjacent items that have no gaps between them (or that actually overlap)
+#ifndef MAX
+#define MAX(A, B) ((A) >= (B) ? (A) : (B))
+#endif
 set_item *items = set->items;
-for (i = 0, j = 1; j < set->nelems; i++, j++) {
-	@<condense overlapping ranges@>
+if (set->nelems != 0) {
+	for (i = 1, j = 1; j < set->nelems; j++) {
+		if (items[i - 1].end + 1 >= items[j].start)
+			items[i - 1].end = MAX(items[i - 1].end, items[j].end);
+		else
+			items[i++] = items[j];
+	}
+	set->nelems = i; 
 }
 @
 
@@ -10907,108 +10918,6 @@ item_compare_for_sorting(const void *l, const void *r)
 
 	return left->start - right->start;
 }
-@
-
-There are multiple possibilities for
-overlapping ranges. For example, there's nothing stopping
-someone from writing @code{[a-q12c-h]}, or @code{[bca123a-c]} or
-almost anything else.  After sorting the various ranges, we
-end up with the following possibilities:
-
-@itemize @bullet
-@item
-Exact duplicate ranges:
-
-@example
-          +---+---+
-item[i]   | a | d |        +---+---+
-          +---+---+   ==>  | a | d |   item[i]
-item[j]   | a | d |        +---+---+
-          +---+---+
-@end example
-
-@noindent
-The duplicate should be removed.
-
-@item
-Adjacent ranges.
-
-@example
-          +---+---+
-item[i]   | a | d |                +---+---+
-          +---+---+---+----   ==>  | a | h |   item[i]
-item[j]           | e | h |        +---+---+
-                  +---+---+
-@end example
-
-@noindent
-The first range should be expanded to include the
-end point of the second, and the second one should
-be removed.
-
-@item
-Completely overlapping:
-
-@example
-          +----------+
-item[i]   | abcdefhi |          +---+---+
-          +----------+    ===>  | a | i |   item[i]
-item[j]   |    def   |          +---+---+
-          +----------+
-@end example
-
-@noindent
-The second one should be removed.
-
-@item
-Partially overlapping on the left:
-
-@example
-          +----------+
-item[i]   | abcdef   |         +---+---+
-          +----------+    ===> | a | h |   item[i]
-item[i]   |    defgh |         +---+---+
-          +----------+
-@end example
-
-@noindent
-Since ranges are sorted by @code{start}, we won't
-have overlapping on the right.
-Here too, the end point of the first range
-should become that of the second, and
-the second should be removed.
-@end itemize
-
-The following sequence of statements implements the logic:
-
-@<condense overlapping ranges@>=
-bool need_shift = false;
-if (items[i].start == items[j].start && items[i].end == items[j].end) {
-	need_shift = true;
-} else if (items[i].end + 1 == items[j].start) {
-	items[i].end = items[j].end;
-	need_shift = true;
-} else if (items[i].start < items[j].start && items[i].end > items[j].end) {
-	need_shift = true;
-} else if (   items[i].start <= items[j].start
-           && items[i].end > items[j].start
-           && items[j].end >= items[i].end) {
-	items[i].end = items[j].end;
-	need_shift = true;
-}
-if (need_shift) {
-	@<shift @code{items} down by one@>
-}
-// otherwise, just continue around the loop
-@
-
-@<shift @code{items} down by one@>=
-for (size_t k = j + 1; k < set->nelems; j++, k++)
-	items[j] = items[k];
-
-set->nelems--;
-i--;	// compensate for loop, continue checking at current position
-j = i + 1;
 @
 
 Finally, we want to see if there is a point where the ranges
