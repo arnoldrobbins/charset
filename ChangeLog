@@ -1,3 +1,9 @@
+2026-05-12         Arnold D. Robbins     <arnold@skeeve.com>
+
+	* charset.twjr (charset_finalize): Fix from Mike Haertel to
+	simplify the code that condenses ranges. Small code layout
+	fix from me. Also small adjustments to the related prose.
+
 2026-04-13         Arnold D. Robbins     <arnold@skeeve.com>
 
 	* charset.twjr: Adjust date and version. Move all handling
